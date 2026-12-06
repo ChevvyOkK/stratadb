@@ -12,4 +12,5 @@ An embedded key-value storage engine in C++20, built as an LSM-tree in small, re
 - M4 done: per-table Bloom filters (measured FPR 0.86% at 10 bits/key), tombstones, merged range iteration over a snapshot.
 - M5 done: tiered compaction (ADR 0002), atomic MANIFEST, recovery verified by crashing at every one of 872 file operations of a flush/compaction workload.
 - M6 done: one writer + concurrent readers (`write_mu_` + `shared_mutex` + immutable `Version` snapshots), stress tests, TSan job.
-- Next: M7 fuzzing, kill -9 harness, benchmarks.
+- M7 done: libFuzzer targets for decoders, kill -9 crash harness (SIGKILL cycles on a real on-disk DB), benchmarks (see docs/benchmarks.md).
+- Next: M8 docs and v0.1.0 release.

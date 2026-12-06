@@ -84,8 +84,8 @@ jobs:
         run: |
           mkdir -p fuzz-results
           ./fuzz-build/strata_seedgen fuzz-results/seeds
-          ./fuzz-build/strata_fuzz_wal -seed=4529 -max_len=4096 -timeout=5 -runs=300000 -artifact_prefix=fuzz-results/ fuzz-results/seeds/wal
-          ./fuzz-build/strata_fuzz_sstable -seed=4529 -max_len=4096 -timeout=5 -runs=300000 -artifact_prefix=fuzz-results/ fuzz-results/seeds/sstable
+          ./fuzz-build/strata_fuzz_wal -seed=4529 -max_len=4096 -timeout=5 -runs=2000000 -artifact_prefix=fuzz-results/ fuzz-results/seeds/wal
+          ./fuzz-build/strata_fuzz_sstable -seed=4529 -max_len=4096 -timeout=5 -runs=2000000 -artifact_prefix=fuzz-results/ fuzz-results/seeds/sstable
       - name: Preserve failing inputs
         if: failure()
         uses: actions/upload-artifact@v4
