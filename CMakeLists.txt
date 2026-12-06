@@ -32,10 +32,17 @@ function(strata_enable_warnings target)
 endfunction()
 
 add_library(stratadb STATIC
+  src/crc32c.cpp
   src/db.cpp
+  src/env_mem.cpp
+  src/env_posix.cpp
   src/status.cpp
+  src/wal.cpp
 )
+find_package(Threads REQUIRED)
 target_include_directories(stratadb PUBLIC include)
+target_include_directories(stratadb PRIVATE src)
+target_link_libraries(stratadb PUBLIC Threads::Threads)
 strata_enable_warnings(stratadb)
 
 enable_testing()

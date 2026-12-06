@@ -7,4 +7,5 @@ An embedded key-value storage engine in C++20, built as an LSM-tree in small, re
 ## Status
 
 - M1 done: public API (`DB::open`, `put`/`get`/`del`), `Status` error model, key/value limits, in-memory backend.
-- Next: M2 write-ahead log with CRC32C and crash-recovery tests.
+- M2 done: write-ahead log (CRC32C), fsync policies, crash-safe recovery tested by truncating the log at every byte offset.
+- Next: M3 memtable and SSTables.

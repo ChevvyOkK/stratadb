@@ -13,8 +13,11 @@ add_library(doctest::doctest ALIAS doctest)
 add_executable(stratadb_tests
   test_main.cpp
   test_api.cpp
+  test_crc_wal.cpp
+  test_recovery.cpp
 )
 target_link_libraries(stratadb_tests PRIVATE stratadb doctest::doctest)
+target_include_directories(stratadb_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
 if(MSVC)
   target_compile_options(stratadb_tests PRIVATE /W4 /utf-8)
 else()
