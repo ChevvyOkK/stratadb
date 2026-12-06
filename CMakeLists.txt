@@ -7,6 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 option(STRATA_WERROR "Treat warnings as errors" ON)
+option(STRATA_TSAN "Build with ThreadSanitizer (GCC/Clang)" OFF)
 option(STRATA_SANITIZE "Build with AddressSanitizer + UBSan (GCC/Clang)" OFF)
 
 if(STRATA_SANITIZE)
@@ -15,6 +16,14 @@ if(STRATA_SANITIZE)
   endif()
   add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined)
   add_link_options(-fsanitize=address,undefined)
+endif()
+
+if(STRATA_TSAN)
+  if(MSVC OR STRATA_SANITIZE)
+    message(FATAL_ERROR "STRATA_TSAN needs GCC/Clang and cannot be combined with STRATA_SANITIZE")
+  endif()
+  add_compile_options(-fsanitize=thread -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=thread)
 endif()
 
 function(strata_enable_warnings target)

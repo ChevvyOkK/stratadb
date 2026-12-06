@@ -19,6 +19,7 @@ add_executable(stratadb_tests
   test_flush.cpp
   test_bloom_iter.cpp
   test_compaction.cpp
+  test_concurrency.cpp
 )
 target_link_libraries(stratadb_tests PRIVATE stratadb doctest::doctest)
 target_include_directories(stratadb_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)

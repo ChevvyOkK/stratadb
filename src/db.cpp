@@ -9,6 +9,8 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <shared_mutex>
+#include <atomic>
 #include <thread>
 #include <vector>
 
@@ -99,7 +101,7 @@ class DBImpl final : public DB {
 
   ~DBImpl() override {
     {
-      std::lock_guard<std::mutex> g(mu_);
+      std::lock_guard<std::mutex> g(write_mu_);
       stop_ = true;
     }
     cv_.notify_all();
@@ -217,13 +219,20 @@ class DBImpl final : public DB {
     if (value == nullptr) return Status::invalidArgument("value output must not be null");
     if (Status s = checkKey(key); !s.isOk()) return s;
     return guarded([&] {
-      std::lock_guard<std::mutex> g(mu_);
-      switch (mem_.get(key, value)) {
-        case LookupState::Found: return Status::ok();
-        case LookupState::Deleted: return Status::notFound();
-        case LookupState::Absent: break;
+      // Look at the memtable and take a reference to the table set under one shared lock, so
+      // both belong to the same instant. The (slow) table reads then run without any lock:
+      // tables are immutable and the Version keeps them alive.
+      std::shared_ptr<const Version> v;
+      {
+        std::shared_lock<std::shared_mutex> lk(state_mu_);
+        switch (mem_.get(key, value)) {
+          case LookupState::Found: return Status::ok();
+          case LookupState::Deleted: return Status::notFound();
+          case LookupState::Absent: break;
+        }
+        v = version_;
       }
-      for (const auto& t : version_->tables) {  // newest first: the first table that knows the key wins
+      for (const auto& t : v->tables) {  // newest first: the first table that knows the key wins
         LookupState st;
         if (Status s = t->get(key, &st, value); !s.isOk()) return s;
         if (st == LookupState::Found) return Status::ok();
@@ -234,7 +243,7 @@ class DBImpl final : public DB {
   }
 
   std::unique_ptr<Iterator> newIterator() override {
-    std::lock_guard<std::mutex> g(mu_);
+    std::shared_lock<std::shared_mutex> lk(state_mu_);
     std::vector<std::unique_ptr<InternalIter>> children;
     children.push_back(VectorIter::fromMemTable(mem_));
     for (const auto& t : version_->tables) children.push_back(t->newIterator());
@@ -243,7 +252,7 @@ class DBImpl final : public DB {
 
   Status flush() override {
     return guarded([&] {
-      std::lock_guard<std::mutex> g(mu_);
+      std::lock_guard<std::mutex> g(write_mu_);
       if (!bg_error_.isOk()) return bg_error_;
       Status s = flushLocked();
       if (!s.isOk()) bg_error_ = s;
@@ -252,15 +261,15 @@ class DBImpl final : public DB {
   }
 
   bool getProperty(Slice name, std::string* value) override {
-    std::lock_guard<std::mutex> g(mu_);
+    std::shared_lock<std::shared_mutex> lk(state_mu_);
     if (name == "strata.num-tables") *value = std::to_string(version_->tables.size());
-    else if (name == "strata.num-flushes") *value = std::to_string(num_flushes_);
+    else if (name == "strata.num-flushes") *value = std::to_string(num_flushes_.load());
     else if (name == "strata.bloom-negatives") {
       std::uint64_t n = 0;
       for (const auto& t : version_->tables) n += t->filterNegatives();
       *value = std::to_string(n);
     }
-    else if (name == "strata.num-compactions") *value = std::to_string(num_compactions_);
+    else if (name == "strata.num-compactions") *value = std::to_string(num_compactions_.load());
     else if (name == "strata.table-entries") {
       std::uint64_t n = 0;
       for (const auto& t : version_->tables) n += t->numEntries();
@@ -290,7 +299,7 @@ class DBImpl final : public DB {
   }
 
   Status write(ValueType type, Slice key, Slice value) {
-    std::lock_guard<std::mutex> g(mu_);
+    std::lock_guard<std::mutex> g(write_mu_);
     if (!bg_error_.isOk()) return bg_error_;
     std::string payload;
     encodeEntry(&payload, type, key, value);
@@ -302,7 +311,10 @@ class DBImpl final : public DB {
     } else {
       unsynced_ = true;
     }
-    mem_.apply(type, key, value);  // only acknowledged (logged) writes become visible
+    {
+      std::unique_lock<std::shared_mutex> lk(state_mu_);  // readers are blocked only for this insert
+      mem_.apply(type, key, value);  // only acknowledged (logged) writes become visible
+    }
     if (mem_.bytes() >= opts_.memtable_bytes) {
       // The write itself is durable in the log; a failed flush poisons later writes instead.
       if (Status s = flushLocked(); !s.isOk()) bg_error_ = s;
@@ -370,8 +382,11 @@ class DBImpl final : public DB {
     nv->tables.insert(nv->tables.end(), version_->tables.begin(), version_->tables.end());
     if (Status s = commitManifest(*nv, log_no); !s.isOk()) return s;
 
-    version_ = std::move(nv);
-    mem_.clear();
+    {
+      std::unique_lock<std::shared_mutex> lk(state_mu_);  // swap table set and empty the memtable atomically
+      version_ = std::move(nv);
+      mem_.clear();
+    }
     ++num_flushes_;
     (void)wal_->sync();
     (void)wal_->close();
@@ -426,13 +441,16 @@ class DBImpl final : public DB {
 
     // Committed. The inputs are deleted once the last reader (iterator, in-flight get) lets go.
     for (std::size_t i = begin; i < end; ++i) tables[i]->markObsolete();
-    version_ = std::move(nv);
+    {
+      std::unique_lock<std::shared_mutex> lk(state_mu_);
+      version_ = std::move(nv);
+    }
     ++num_compactions_;
     return Status::ok();
   }
 
   void syncerLoop() {
-    std::unique_lock<std::mutex> lk(mu_);
+    std::unique_lock<std::mutex> lk(write_mu_);
     while (!stop_) {
       cv_.wait_for(lk, std::chrono::milliseconds(opts_.sync_interval_ms), [&] { return stop_; });
       if (stop_) break;
@@ -447,7 +465,11 @@ class DBImpl final : public DB {
   Env* env_;
   std::unique_ptr<Env> owned_env_;
 
-  std::mutex mu_;
+  // Locking: `write_mu_` serializes writers, flushes and compactions (all file I/O happens under
+  // it only). `state_mu_` guards `mem_` and `version_` and is held exclusively just for the
+  // in-memory mutation, so readers never wait for disk I/O. Lock order: write_mu_ -> state_mu_.
+  std::mutex write_mu_;
+  mutable std::shared_mutex state_mu_;
   std::condition_variable cv_;
   bool stop_ = false;
   bool unsynced_ = false;
@@ -455,8 +477,8 @@ class DBImpl final : public DB {
   MemTable mem_;
   std::shared_ptr<const Version> version_ = std::make_shared<Version>();
   std::uint64_t next_file_ = 1;
-  std::uint64_t num_flushes_ = 0;
-  std::uint64_t num_compactions_ = 0;
+  std::atomic<std::uint64_t> num_flushes_{0};
+  std::atomic<std::uint64_t> num_compactions_{0};
   std::uint64_t cur_log_number_ = 0;
   std::unique_ptr<WalWriter> wal_;
   std::thread syncer_;
