@@ -6,8 +6,8 @@ namespace strata {
 
 std::uint64_t BloomFilter::hashKey(std::string_view key) {
   std::uint64_t h = 0xcbf29ce484222325ULL;  // FNV-1a, followed by a finalizer to mix the high bits
-  for (unsigned char c : key) {
-    h ^= c;
+  for (char ch : key) {
+    h ^= static_cast<unsigned char>(ch);
     h *= 0x100000001b3ULL;
   }
   h ^= h >> 32;
