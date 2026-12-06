@@ -70,6 +70,13 @@ endif()
 enable_testing()
 add_subdirectory(tests)
 add_subdirectory(bench)
+add_subdirectory(examples)
+
+install(FILES LICENSE README.md DESTINATION .)
+install(FILES docs/format.md docs/benchmarks.md DESTINATION docs)
+install(FILES examples/basic.cpp examples/kvcli.cpp DESTINATION examples)
+set(CPACK_PACKAGE_FILE_NAME "stratadb-${PROJECT_VERSION}-${CMAKE_SYSTEM_NAME}-${CMAKE_SYSTEM_PROCESSOR}")
+include(CPack)
 
 # Developer tools (also used by CI): fuzzer seed generator and the kill -9 crash harness.
 add_executable(strata_seedgen tools/seedgen.cpp)

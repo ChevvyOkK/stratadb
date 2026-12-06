@@ -5,7 +5,7 @@
 
 namespace strata {
 namespace {
-constexpr std::uint64_t kManifestMagic = 0x464E414D52545354ULL;  // "STSTRMANF"-ish tag, little endian
+constexpr std::uint64_t kManifestMagic = 0x464E414D52545354ULL;  // arbitrary tag
 constexpr std::uint32_t kManifestVersion = 1;
 constexpr std::size_t kFixedPart = 8 + 4 + 8 + 8 + 4;
 }  // namespace

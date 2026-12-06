@@ -1,0 +1,16 @@
+add_executable(kvcli kvcli.cpp)
+target_link_libraries(kvcli PRIVATE stratadb)
+strata_enable_warnings(kvcli)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND NOT WIN32)
+  target_link_options(kvcli PRIVATE -static-libstdc++ -static-libgcc)
+endif()
+if(MINGW)
+  target_link_options(kvcli PRIVATE -static)
+endif()
+
+add_executable(basic basic.cpp)
+target_link_libraries(basic PRIVATE stratadb)
+strata_enable_warnings(basic)
+add_test(NAME example_basic COMMAND basic)
+
+install(TARGETS kvcli RUNTIME DESTINATION bin)

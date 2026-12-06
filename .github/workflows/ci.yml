@@ -30,6 +30,17 @@ jobs:
         run: cmake --build build --config Release --parallel
       - name: Test
         run: ctest --test-dir build --build-config Release --output-on-failure -V
+      - name: kvcli smoke test
+        shell: bash
+        run: |
+          CLI=$(find build -type f \( -name kvcli -o -name kvcli.exe \) | head -1)
+          DB="$RUNNER_TEMP/smoke-db"
+          "$CLI" "$DB" put greeting hello
+          test "$("$CLI" "$DB" get greeting)" = "hello"
+          "$CLI" "$DB" del greeting
+          if "$CLI" "$DB" get greeting; then echo "deleted key still readable"; exit 1; fi
+          "$CLI" "$DB" put a 1 && "$CLI" "$DB" put b 2
+          test "$("$CLI" "$DB" scan | wc -l | tr -d ' ')" = "2"
 
   sanitizers:
     name: linux-asan-ubsan
