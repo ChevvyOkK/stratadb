@@ -18,8 +18,8 @@ BlockHandle decodeHandle(const char* p) { return {decodeFixed64(p), decodeFixed3
 
 }  // namespace
 
-TableBuilder::TableBuilder(std::unique_ptr<WritableFile> file, std::size_t block_size)
-    : file_(std::move(file)), block_size_(block_size) {}
+TableBuilder::TableBuilder(std::unique_ptr<WritableFile> file, std::size_t block_size, int bloom_bits_per_key)
+    : file_(std::move(file)), block_size_(block_size), bloom_bits_(bloom_bits_per_key) {}
 
 TableBuilder::~TableBuilder() = default;
 
@@ -49,6 +49,7 @@ Status TableBuilder::add(ValueType type, std::string_view key, std::string_view 
   encodeEntry(&block_, type, key, value);
   last_key_.assign(key);
   ++num_entries_;
+  if (bloom_bits_ > 0) key_hashes_.push_back(BloomFilter::hashKey(key));
   if (block_.size() >= block_size_) return flushBlock();
   return Status::ok();
 }
@@ -58,6 +59,9 @@ Status TableBuilder::finish() {
   finished_ = true;
   if (Status s = flushBlock(); !s.isOk()) return s;
   BlockHandle filter_h, index_h;
+  if (bloom_bits_ > 0 && !key_hashes_.empty()) {
+    if (Status s = writeBlock(BloomFilter::build(key_hashes_, bloom_bits_), &filter_h); !s.isOk()) return s;
+  }
   if (Status s = writeBlock(index_, &index_h); !s.isOk()) return s;
   std::string footer;
   putFixed64(&footer, filter_h.offset);
@@ -105,7 +109,7 @@ Status Table::init() {
   num_entries_ = decodeFixed64(f + 24);
   const std::uint64_t body = size - kFooterSize;
   auto inBounds = [&](const BlockHandle& h) { return h.offset <= body && h.size + kBlockCrcSize <= body - h.offset; };
-  if (!inBounds(index_h) || (filter_h.size != 0)) {
+  if (!inBounds(index_h) || (filter_h.size != 0 && !inBounds(filter_h))) {
     return Status::corruption("block handle out of range: " + path_);
   }
 
@@ -133,6 +137,12 @@ Status Table::init() {
     if (!inBounds(e.handle)) return Status::corruption("data handle out of range: " + path_);
     index_.push_back(std::move(e));
   }
+  if (filter_h.size != 0) {
+    std::string filter_contents;
+    if (Status s = readRaw(filter_h, &filter_contents); !s.isOk()) return s;
+    filter_ = BloomFilter::parse(std::move(filter_contents));
+    if (!filter_) return Status::corruption("bad filter block: " + path_);
+  }
   return Status::ok();
 }
 
@@ -156,6 +166,10 @@ Status Table::readBlock(const BlockHandle& h, std::vector<BlockEntry>* out) cons
 
 Status Table::get(std::string_view key, LookupState* state, std::string* value) const {
   *state = LookupState::Absent;
+  if (filter_ && !filter_->mayContain(key)) {
+    filter_negatives_.fetch_add(1, std::memory_order_relaxed);
+    return Status::ok();
+  }
   auto it = std::lower_bound(index_.begin(), index_.end(), key,
                              [](const IndexEntry& e, std::string_view k) { return e.last_key < k; });
   if (it == index_.end()) return Status::ok();

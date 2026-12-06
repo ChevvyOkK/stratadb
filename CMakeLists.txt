@@ -32,6 +32,7 @@ function(strata_enable_warnings target)
 endfunction()
 
 add_library(stratadb STATIC
+  src/bloom.cpp
   src/crc32c.cpp
   src/db.cpp
   src/env_mem.cpp

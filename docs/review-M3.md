@@ -3,7 +3,7 @@
 ## Порядок чтения
 
 1. `docs/adr/0001-memtable.md` — почему `std::map`, а не skip list.
-2. `src/memtable.hpp` — буфер записей, тombstone как запись типа `Deletion`.
+2. `src/memtable.hpp` — буфер записей, tombstone как запись типа `Deletion`.
 3. `src/table_format.hpp` — раскладка файла и футера (подробнее в `docs/format.md`).
 4. `src/table.cpp` — `TableBuilder` (запись), `Table::init/get/readBlock`, итератор.
 5. `src/db.cpp` — `flushLocked()`, чтение «memtable -> SSTable от новых к старым», восстановление таблиц.

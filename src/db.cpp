@@ -13,7 +13,9 @@
 
 #include "entry.hpp"
 #include "memtable.hpp"
+#include "merge_iter.hpp"
 #include "table.hpp"
+#include "version.hpp"
 #include "wal.hpp"
 
 namespace strata {
@@ -57,6 +59,36 @@ bool parseNumbered(const std::string& name, const std::string& ext, std::uint64_
   *number = n;
   return true;
 }
+
+/// Public iterator: a merged view of the memtable snapshot and the tables, with tombstones hidden.
+class DBIterator final : public Iterator {
+ public:
+  DBIterator(std::unique_ptr<InternalIter> it, std::shared_ptr<const Version> keep_alive)
+      : it_(std::move(it)), keep_alive_(std::move(keep_alive)) {}
+  bool valid() const override { return it_->valid(); }
+  void seekToFirst() override {
+    it_->seekToFirst();
+    skipDeleted();
+  }
+  void seek(Slice target) override {
+    it_->seek(target);
+    skipDeleted();
+  }
+  void next() override {
+    it_->next();
+    skipDeleted();
+  }
+  Slice key() const override { return it_->key(); }
+  Slice value() const override { return it_->value(); }
+  Status status() const override { return it_->status(); }
+
+ private:
+  void skipDeleted() {
+    while (it_->valid() && it_->type() == ValueType::Deletion) it_->next();
+  }
+  std::unique_ptr<InternalIter> it_;
+  std::shared_ptr<const Version> keep_alive_;  // keeps the tables (and their files) alive
+};
 
 class DBImpl final : public DB {
  public:
@@ -174,6 +206,14 @@ class DBImpl final : public DB {
     });
   }
 
+  std::unique_ptr<Iterator> newIterator() override {
+    std::lock_guard<std::mutex> g(mu_);
+    std::vector<std::unique_ptr<InternalIter>> children;
+    children.push_back(VectorIter::fromMemTable(mem_));
+    for (const auto& t : version_->tables) children.push_back(t->newIterator());
+    return std::make_unique<DBIterator>(std::make_unique<MergingIter>(std::move(children)), version_);
+  }
+
   Status flush() override {
     return guarded([&] {
       std::lock_guard<std::mutex> g(mu_);
@@ -188,6 +228,11 @@ class DBImpl final : public DB {
     std::lock_guard<std::mutex> g(mu_);
     if (name == "strata.num-tables") *value = std::to_string(version_->tables.size());
     else if (name == "strata.num-flushes") *value = std::to_string(num_flushes_);
+    else if (name == "strata.bloom-negatives") {
+      std::uint64_t n = 0;
+      for (const auto& t : version_->tables) n += t->filterNegatives();
+      *value = std::to_string(n);
+    }
     else if (name == "strata.memtable-bytes") *value = std::to_string(mem_.bytes());
     else return false;
     return true;
@@ -243,7 +288,7 @@ class DBImpl final : public DB {
     {
       std::unique_ptr<WritableFile> f;
       if (Status s = env_->newWritableFile(tmp, false, &f); !s.isOk()) return s;
-      TableBuilder b(std::move(f), opts_.block_size);
+      TableBuilder b(std::move(f), opts_.block_size, opts_.bloom_bits_per_key);
       Status s;
       for (const auto& [k, e] : mem_.entries()) {
         s = b.add(e.type, k, e.value);
@@ -300,9 +345,6 @@ class DBImpl final : public DB {
   bool stop_ = false;
   bool unsynced_ = false;
   Status bg_error_;
-  struct Version {
-    std::vector<std::shared_ptr<Table>> tables;  // newest first
-  };
   MemTable mem_;
   std::shared_ptr<const Version> version_ = std::make_shared<Version>();
   std::uint64_t next_file_ = 1;

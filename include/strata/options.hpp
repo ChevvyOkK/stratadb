@@ -35,6 +35,8 @@ struct Options {
   std::size_t memtable_bytes = 4 * 1024 * 1024;
   /// Target size of an SSTable data block (before the block is cut).
   std::size_t block_size = 4096;
+  /// Bloom filter size per SSTable; 0 disables filters. 10 bits/key gives roughly a 1% false-positive rate.
+  int bloom_bits_per_key = 10;
   /// File-system abstraction; nullptr means the real file system (or a private MemEnv
   /// if `in_memory`). Not owned; must outlive the DB.
   Env* env = nullptr;

@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "bloom.hpp"
 #include "iterator.hpp"
 #include "strata/env.hpp"
 #include "table_format.hpp"
@@ -13,7 +14,8 @@ namespace strata {
 /// Writes an SSTable. Keys must be added in strictly increasing order.
 class TableBuilder {
  public:
-  TableBuilder(std::unique_ptr<WritableFile> file, std::size_t block_size);
+  /// `bloom_bits_per_key` == 0 disables the filter block.
+  TableBuilder(std::unique_ptr<WritableFile> file, std::size_t block_size, int bloom_bits_per_key);
   ~TableBuilder();
   Status add(ValueType type, std::string_view key, std::string_view value);
   /// Writes the last block, index, filter and footer, then fsyncs and closes the file.
@@ -27,6 +29,8 @@ class TableBuilder {
 
   std::unique_ptr<WritableFile> file_;
   std::size_t block_size_;
+  int bloom_bits_;
+  std::vector<std::uint64_t> key_hashes_;
   std::string block_;
   std::string last_key_;
   std::string index_;
@@ -53,6 +57,9 @@ class Table : public std::enable_shared_from_this<Table> {
   std::unique_ptr<InternalIter> newIterator() const;
 
   void markObsolete() { obsolete_.store(true); }
+  bool hasFilter() const { return filter_ != nullptr; }
+  /// Lookups this table answered "absent" from its Bloom filter alone, without reading a data block.
+  std::uint64_t filterNegatives() const { return filter_negatives_.load(std::memory_order_relaxed); }
 
   struct IndexEntry {
     std::string last_key;
@@ -77,8 +84,10 @@ class Table : public std::enable_shared_from_this<Table> {
   std::unique_ptr<RandomAccessFile> file_;
   std::vector<IndexEntry> index_;
   std::uint64_t num_entries_ = 0;
+  std::shared_ptr<const BloomFilter> filter_;
   std::string empty_;
   std::atomic<bool> obsolete_{false};
+  mutable std::atomic<std::uint64_t> filter_negatives_{0};
 };
 
 }  // namespace strata

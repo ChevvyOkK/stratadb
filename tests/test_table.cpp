@@ -26,7 +26,7 @@ struct Built {
 void build(Built* b, int n, std::size_t block_size = 128) {
   std::unique_ptr<WritableFile> f;
   REQUIRE(b->env.newWritableFile("t.sst", false, &f).isOk());
-  TableBuilder tb(std::move(f), block_size);
+  TableBuilder tb(std::move(f), block_size, 10);
   for (int i = 0; i < n; ++i) {
     const bool del = i % 7 == 3;
     MemEntry e{del ? ValueType::Deletion : ValueType::Value, del ? "" : "value-" + std::to_string(i)};
@@ -130,7 +130,7 @@ TEST_CASE("table: builder rejects out-of-order keys") {
   MemEnv env;
   std::unique_ptr<WritableFile> f;
   REQUIRE(env.newWritableFile("t.sst", false, &f).isOk());
-  TableBuilder tb(std::move(f), 4096);
+  TableBuilder tb(std::move(f), 4096, 10);
   REQUIRE(tb.add(ValueType::Value, "b", "1").isOk());
   CHECK_FALSE(tb.add(ValueType::Value, "a", "1").isOk());
   CHECK_FALSE(tb.add(ValueType::Value, "b", "1").isOk());
