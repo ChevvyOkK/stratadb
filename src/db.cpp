@@ -8,11 +8,13 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <vector>
 
 #include "entry.hpp"
 #include "memtable.hpp"
+#include "manifest.hpp"
 #include "merge_iter.hpp"
 #include "table.hpp"
 #include "version.hpp"
@@ -123,35 +125,59 @@ class DBImpl final : public DB {
       if (Status s = env_->syncDir(path_); !s.isOk()) return s;
     }
 
+    // 1. The MANIFEST says which tables are live and which logs are already covered by them.
+    ManifestData manifest;
+    const std::string manifest_path = path_ + "/" + kManifestName;
+    if (env_->fileExists(manifest_path)) {
+      std::string data;
+      if (Status s = env_->readFile(manifest_path, &data); !s.isOk()) return s;
+      if (Status s = decodeManifest(data, &manifest); !s.isOk()) return s;
+    }
+
+    // 2. Classify the directory. Anything the MANIFEST does not know about is a leftover of a
+    //    crashed flush/compaction (or an obsolete input) and is deleted.
     std::vector<std::string> names;
     if (Status s = env_->listDir(path_, &names); !s.isOk()) return s;
-    std::vector<std::uint64_t> logs, ssts;
-    std::uint64_t max_number = 0;
+    std::set<std::uint64_t> live;
+    for (const auto& t : manifest.tables) live.insert(t.number);
+    std::vector<std::uint64_t> logs;
+    std::uint64_t max_number = manifest.next_file > 0 ? manifest.next_file - 1 : 0;
     for (const auto& n : names) {
       std::uint64_t num = 0;
-      if (parseNumbered(n, "tmp", &num)) {
-        (void)env_->removeFile(path_ + "/" + n);  // an unfinished flush; its data is still in the log
-        max_number = std::max(max_number, num);
-      } else if (parseNumbered(n, "log", &num)) {
-        logs.push_back(num);
+      if (n == kManifestTmpName) {
+        (void)env_->removeFile(path_ + "/" + n);
+      } else if (parseNumbered(n, "tmp", &num)) {
+        (void)env_->removeFile(path_ + "/" + n);
         max_number = std::max(max_number, num);
       } else if (parseNumbered(n, "sst", &num)) {
-        ssts.push_back(num);
         max_number = std::max(max_number, num);
+        if (live.count(num) == 0) (void)env_->removeFile(path_ + "/" + n);
+      } else if (parseNumbered(n, "log", &num)) {
+        max_number = std::max(max_number, num);
+        if (num < manifest.log_number) {
+          (void)env_->removeFile(path_ + "/" + n);
+        } else {
+          logs.push_back(num);
+        }
       }
     }
     std::sort(logs.begin(), logs.end());
-    std::sort(ssts.begin(), ssts.end(), std::greater<>());  // newest first
+    next_file_ = max_number + 1;
+
+    // 3. Open the live tables in manifest order (newest first).
     auto version = std::make_shared<Version>();
-    for (std::uint64_t num : ssts) {
+    for (const auto& ref : manifest.tables) {
       std::shared_ptr<Table> t;
-      if (Status s = Table::open(env_, numberedName(path_, num, "sst"), num, &t); !s.isOk()) return s;
+      if (Status s = Table::open(env_, numberedName(path_, ref.number, "sst"), ref.number, &t); !s.isOk()) {
+        return Status::corruption("cannot open table " + std::to_string(ref.number) + " listed in MANIFEST: " + s.toString());
+      }
+      t->setTier(ref.tier);
       version->tables.push_back(std::move(t));
     }
     version_ = std::move(version);
 
-    // Replaying every log in order is idempotent, so a crash at any point of this
-    // procedure (even in the middle of the re-write below) can simply be recovered again.
+    // 4. Replay the logs that are not yet in tables. Replaying is idempotent, so a crash at any
+    //    point of this procedure (even half-way through the re-write below) is simply recovered again.
     for (std::uint64_t num : logs) {
       std::string contents;
       if (Status s = env_->readFile(numberedName(path_, num, "log"), &contents); !s.isOk()) return s;
@@ -160,13 +186,13 @@ class DBImpl final : public DB {
       if (!s.isOk()) return s;
     }
 
-    // Re-write the recovered state into a fresh log (dropping any torn tail), then retire the old ones.
-    const std::uint64_t number = max_number + 1;
-    next_file_ = number + 1;
+    // 5. Re-write the recovered state into a fresh log (dropping any torn tail), make the MANIFEST
+    //    point at it, then retire the old logs.
+    const std::uint64_t number = next_file_++;
     std::unique_ptr<WritableFile> f;
     if (Status s = env_->newWritableFile(numberedName(path_, number, "log"), false, &f); !s.isOk()) return s;
     wal_ = std::make_unique<WalWriter>(std::move(f));
-    cur_log_name_ = numberedName(path_, number, "log");
+    cur_log_number_ = number;
     for (const auto& [k, e] : mem_.entries()) {
       std::string payload;
       encodeEntry(&payload, e.type, k, e.value);
@@ -174,6 +200,7 @@ class DBImpl final : public DB {
     }
     if (Status s = wal_->sync(); !s.isOk()) return s;
     if (Status s = env_->syncDir(path_); !s.isOk()) return s;
+    if (Status s = commitManifest(*version_, number); !s.isOk()) return s;
     for (std::uint64_t num : logs) (void)env_->removeFile(numberedName(path_, num, "log"));
 
     if (opts_.sync_policy == SyncPolicy::Interval) syncer_ = std::thread([this] { syncerLoop(); });
@@ -233,6 +260,16 @@ class DBImpl final : public DB {
       for (const auto& t : version_->tables) n += t->filterNegatives();
       *value = std::to_string(n);
     }
+    else if (name == "strata.num-compactions") *value = std::to_string(num_compactions_);
+    else if (name == "strata.table-entries") {
+      std::uint64_t n = 0;
+      for (const auto& t : version_->tables) n += t->numEntries();
+      *value = std::to_string(n);
+    }
+    else if (name == "strata.tiers") {
+      value->clear();
+      for (const auto& t : version_->tables) *value += (value->empty() ? "" : ",") + std::to_string(t->tier());
+    }
     else if (name == "strata.memtable-bytes") *value = std::to_string(mem_.bytes());
     else return false;
     return true;
@@ -273,54 +310,124 @@ class DBImpl final : public DB {
     return Status::ok();
   }
 
-  /// Turns the memtable into an SSTable and retires its log. Crash-safe at every step:
-  /// the table appears under its final name only via an atomic rename after it was fsynced,
-  /// and the old log is deleted last, so recovery can only ever see a superset of the data
-  /// (replaying a log whose contents are already in a table is harmless).
-  Status flushLocked() {
-    if (mem_.empty()) return Status::ok();
-    const std::uint64_t log_no = next_file_++;
-    const std::uint64_t sst_no = next_file_++;
-    std::unique_ptr<WritableFile> logf;
-    if (Status s = env_->newWritableFile(numberedName(path_, log_no, "log"), false, &logf); !s.isOk()) return s;
-    const std::string tmp = numberedName(path_, sst_no, "tmp");
-    const std::string fin = numberedName(path_, sst_no, "sst");
+  Status commitManifest(const Version& v, std::uint64_t log_number) {
+    ManifestData m;
+    m.next_file = next_file_;
+    m.log_number = log_number;
+    for (const auto& t : v.tables) m.tables.push_back({t->number(), t->tier()});
+    return writeManifest(env_, path_, m);
+  }
+
+  /// Writes `iter`'s entries (skipping tombstones if `drop_tombstones`) into a new table file.
+  /// `*out` stays null if nothing was written. Crash-safe: the file appears under its final
+  /// name only after an fsync and an atomic rename.
+  Status buildTable(InternalIter* iter, bool drop_tombstones, std::shared_ptr<Table>* out) {
+    const std::uint64_t number = next_file_++;
+    const std::string tmp = numberedName(path_, number, "tmp");
+    const std::string fin = numberedName(path_, number, "sst");
+    std::uint64_t entries = 0;
     {
       std::unique_ptr<WritableFile> f;
       if (Status s = env_->newWritableFile(tmp, false, &f); !s.isOk()) return s;
       TableBuilder b(std::move(f), opts_.block_size, opts_.bloom_bits_per_key);
       Status s;
-      for (const auto& [k, e] : mem_.entries()) {
-        s = b.add(e.type, k, e.value);
+      for (; iter->valid(); iter->next()) {
+        if (drop_tombstones && iter->type() == ValueType::Deletion) continue;
+        s = b.add(iter->type(), iter->key(), iter->value());
         if (!s.isOk()) break;
       }
-      if (s.isOk()) s = b.finish();
+      if (s.isOk()) s = iter->status();
+      entries = b.numEntries();
+      if (s.isOk() && entries > 0) s = b.finish();
       if (!s.isOk()) {
         (void)env_->removeFile(tmp);
         return s;
       }
     }
+    if (entries == 0) {
+      (void)env_->removeFile(tmp);
+      return Status::ok();
+    }
     if (Status s = env_->renameFile(tmp, fin); !s.isOk()) return s;
     if (Status s = env_->syncDir(path_); !s.isOk()) return s;
-    std::shared_ptr<Table> table;
-    if (Status s = Table::open(env_, fin, sst_no, &table); !s.isOk()) return s;
+    return Table::open(env_, fin, number, out);
+  }
 
+  /// Turns the memtable into a tier-0 SSTable and retires its log. The MANIFEST rename is the
+  /// commit point: before it, recovery replays the old log (the new table is an unlisted orphan
+  /// and is deleted); after it, the old log is ignored. Either way no data is lost or duplicated.
+  Status flushLocked() {
+    if (mem_.empty()) return Status::ok();
+    const std::uint64_t log_no = next_file_++;
+    std::unique_ptr<WritableFile> logf;
+    if (Status s = env_->newWritableFile(numberedName(path_, log_no, "log"), false, &logf); !s.isOk()) return s;
+    auto it = VectorIter::fromMemTable(mem_);
+    it->seekToFirst();
+    std::shared_ptr<Table> table;
+    if (Status s = buildTable(it.get(), false, &table); !s.isOk()) return s;
     auto nv = std::make_shared<Version>();
-    nv->tables.push_back(std::move(table));
+    nv->tables.push_back(std::move(table));  // memtable is non-empty, so a table was produced
     nv->tables.insert(nv->tables.end(), version_->tables.begin(), version_->tables.end());
+    if (Status s = commitManifest(*nv, log_no); !s.isOk()) return s;
+
     version_ = std::move(nv);
     mem_.clear();
     ++num_flushes_;
-
-    // Retire the old log. If it cannot be deleted it would later replay stale values over newer
-    // tables, so that is an error (the manifest of M5 removes this failure mode).
     (void)wal_->sync();
     (void)wal_->close();
-    const std::string old = cur_log_name_;
+    const std::string old = numberedName(path_, cur_log_number_, "log");
     wal_ = std::make_unique<WalWriter>(std::move(logf));
-    cur_log_name_ = numberedName(path_, log_no, "log");
+    cur_log_number_ = log_no;
     unsynced_ = false;
-    if (Status s = env_->removeFile(old); !s.isOk()) return s;
+    (void)env_->removeFile(old);  // harmless if it fails: the MANIFEST already says it is obsolete
+    return maybeCompactLocked();
+  }
+
+  /// Tiered compaction: while `compaction_trigger` or more adjacent tables share a tier, merge
+  /// them into one table of the next tier. Adjacent (not merely same-tier) keeps the
+  /// newest-first order of the table list valid. Tombstones are dropped only when the run
+  /// includes the oldest table, because only then nothing older can be resurrected.
+  Status maybeCompactLocked() {
+    if (opts_.compaction_trigger < 2) return Status::ok();
+    for (;;) {
+      const auto& tables = version_->tables;
+      std::size_t begin = 0, end = 0;
+      for (std::size_t i = 0; i < tables.size();) {
+        std::size_t j = i;
+        while (j < tables.size() && tables[j]->tier() == tables[i]->tier()) ++j;
+        if (j - i >= opts_.compaction_trigger) {
+          begin = i;
+          end = j;
+          break;
+        }
+        i = j;
+      }
+      if (end == 0) return Status::ok();
+      if (Status s = compactRun(begin, end); !s.isOk()) return s;
+    }
+  }
+
+  Status compactRun(std::size_t begin, std::size_t end) {
+    const auto& tables = version_->tables;
+    const bool bottom = end == tables.size();
+    std::vector<std::unique_ptr<InternalIter>> children;
+    for (std::size_t i = begin; i < end; ++i) children.push_back(tables[i]->newIterator());
+    MergingIter merged(std::move(children));
+    merged.seekToFirst();
+    std::shared_ptr<Table> out;
+    if (Status s = buildTable(&merged, bottom, &out); !s.isOk()) return s;
+    if (out) out->setTier(tables[begin]->tier() + 1);
+
+    auto nv = std::make_shared<Version>();
+    nv->tables.assign(tables.begin(), tables.begin() + static_cast<std::ptrdiff_t>(begin));
+    if (out) nv->tables.push_back(out);
+    nv->tables.insert(nv->tables.end(), tables.begin() + static_cast<std::ptrdiff_t>(end), tables.end());
+    if (Status s = commitManifest(*nv, cur_log_number_); !s.isOk()) return s;
+
+    // Committed. The inputs are deleted once the last reader (iterator, in-flight get) lets go.
+    for (std::size_t i = begin; i < end; ++i) tables[i]->markObsolete();
+    version_ = std::move(nv);
+    ++num_compactions_;
     return Status::ok();
   }
 
@@ -349,7 +456,8 @@ class DBImpl final : public DB {
   std::shared_ptr<const Version> version_ = std::make_shared<Version>();
   std::uint64_t next_file_ = 1;
   std::uint64_t num_flushes_ = 0;
-  std::string cur_log_name_;
+  std::uint64_t num_compactions_ = 0;
+  std::uint64_t cur_log_number_ = 0;
   std::unique_ptr<WalWriter> wal_;
   std::thread syncer_;
 };

@@ -37,6 +37,7 @@ add_library(stratadb STATIC
   src/db.cpp
   src/env_mem.cpp
   src/env_posix.cpp
+  src/manifest.cpp
   src/status.cpp
   src/table.cpp
   src/wal.cpp

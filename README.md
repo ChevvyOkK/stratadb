@@ -10,4 +10,5 @@ An embedded key-value storage engine in C++20, built as an LSM-tree in small, re
 - M2 done: write-ahead log (CRC32C), fsync policies, crash-safe recovery tested by truncating the log at every byte offset.
 - M3 done: memtable (ADR 0001), SSTables (data blocks, index, footer with magic + checksum), newest-first reads, atomic flush.
 - M4 done: per-table Bloom filters (measured FPR 0.86% at 10 bits/key), tombstones, merged range iteration over a snapshot.
-- Next: M5 compaction and MANIFEST.
+- M5 done: tiered compaction (ADR 0002), atomic MANIFEST, recovery verified by crashing at every one of 872 file operations of a flush/compaction workload.
+- Next: M6 concurrency.

@@ -56,6 +56,9 @@ class Table : public std::enable_shared_from_this<Table> {
   Status get(std::string_view key, LookupState* state, std::string* value) const;
   std::unique_ptr<InternalIter> newIterator() const;
 
+  /// Compaction tier (0 = fresh from a flush). Set once, before the table is published.
+  std::uint32_t tier() const { return tier_; }
+  void setTier(std::uint32_t t) { tier_ = t; }
   void markObsolete() { obsolete_.store(true); }
   bool hasFilter() const { return filter_ != nullptr; }
   /// Lookups this table answered "absent" from its Bloom filter alone, without reading a data block.
@@ -85,6 +88,7 @@ class Table : public std::enable_shared_from_this<Table> {
   std::vector<IndexEntry> index_;
   std::uint64_t num_entries_ = 0;
   std::shared_ptr<const BloomFilter> filter_;
+  std::uint32_t tier_ = 0;
   std::string empty_;
   std::atomic<bool> obsolete_{false};
   mutable std::atomic<std::uint64_t> filter_negatives_{0};

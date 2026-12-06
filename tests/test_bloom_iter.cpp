@@ -20,13 +20,14 @@ std::vector<std::uint64_t> hashes(const std::string& prefix, int n) {
   return h;
 }
 
-std::unique_ptr<DB> openDb(Env* env, int bloom_bits = 10, std::size_t memtable = 1 << 20) {
+std::unique_ptr<DB> openDb(Env* env, int bloom_bits = 10, std::size_t memtable = 1 << 20, unsigned trigger = 4) {
   Options o;
   o.env = env;
   o.sync_policy = SyncPolicy::Never;
   o.memtable_bytes = memtable;
   o.block_size = 256;
   o.bloom_bits_per_key = bloom_bits;
+  o.compaction_trigger = trigger;
   std::unique_ptr<DB> db;
   Status s = DB::open("db", o, &db);
   REQUIRE_MESSAGE(s.isOk(), s.toString());
@@ -85,7 +86,7 @@ TEST_CASE("bloom: malformed filter blocks are rejected") {
 TEST_CASE("bloom filters spare lookups of missing keys; disabling them changes no answers") {
   for (int bits : {10, 0}) {
     MemEnv env;
-    auto db = openDb(&env, bits);
+    auto db = openDb(&env, bits, 1 << 20, 0);  // no compaction: keep 4 separate tables
     for (int t = 0; t < 4; ++t) {
       for (int i = 0; i < 200; ++i) REQUIRE(db->put("t" + std::to_string(t) + "-" + std::to_string(i), "v").isOk());
       REQUIRE(db->flush().isOk());
