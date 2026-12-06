@@ -61,3 +61,51 @@ jobs:
         env:
           TSAN_OPTIONS: halt_on_error=1 second_deadlock_stack=1
         run: ctest --test-dir build --output-on-failure -V
+
+  crash-harness:
+    name: kill -9 crash harness (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++
+      - run: cmake --build build --target strata_crash_harness --parallel
+      - name: 300 SIGKILL cycles on one on-disk database, three seeds
+        run: |
+          for seed in 1 2 3; do ./build/strata_crash_harness 100 $seed; done
+
+  fuzz:
+    name: Fuzzing (Clang libFuzzer + ASan/UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B fuzz-build -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSTRATA_FUZZ=ON
+      - run: cmake --build fuzz-build --target strata_fuzz_wal strata_fuzz_sstable strata_seedgen --parallel
+      - name: Seed the corpora and fuzz the decoders
+        run: |
+          mkdir -p fuzz-results
+          ./fuzz-build/strata_seedgen fuzz-results/seeds
+          ./fuzz-build/strata_fuzz_wal -seed=4529 -max_len=4096 -timeout=5 -runs=300000 -artifact_prefix=fuzz-results/ fuzz-results/seeds/wal
+          ./fuzz-build/strata_fuzz_sstable -seed=4529 -max_len=4096 -timeout=5 -runs=300000 -artifact_prefix=fuzz-results/ fuzz-results/seeds/sstable
+      - name: Preserve failing inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stratadb-fuzz-failure
+          path: fuzz-results/*-*
+          if-no-files-found: ignore
+
+  benchmarks:
+    name: benchmarks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++
+      - run: cmake --build build --target stratadb_bench --parallel
+      - name: Run benchmarks
+        run: ./build/bench/stratadb_bench --runs 5 | tee bench.md
+      - name: Publish results to the job summary
+        run: cat bench.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-results
+          path: bench.md
