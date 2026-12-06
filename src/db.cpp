@@ -5,11 +5,15 @@
 #include <condition_variable>
 #include <cstdio>
 #include <exception>
-#include <map>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 #include "entry.hpp"
+#include "memtable.hpp"
+#include "table.hpp"
 #include "wal.hpp"
 
 namespace strata {
@@ -89,16 +93,30 @@ class DBImpl final : public DB {
 
     std::vector<std::string> names;
     if (Status s = env_->listDir(path_, &names); !s.isOk()) return s;
-    std::vector<std::uint64_t> logs;
+    std::vector<std::uint64_t> logs, ssts;
     std::uint64_t max_number = 0;
     for (const auto& n : names) {
       std::uint64_t num = 0;
-      if (parseNumbered(n, "log", &num)) {
+      if (parseNumbered(n, "tmp", &num)) {
+        (void)env_->removeFile(path_ + "/" + n);  // an unfinished flush; its data is still in the log
+        max_number = std::max(max_number, num);
+      } else if (parseNumbered(n, "log", &num)) {
         logs.push_back(num);
+        max_number = std::max(max_number, num);
+      } else if (parseNumbered(n, "sst", &num)) {
+        ssts.push_back(num);
         max_number = std::max(max_number, num);
       }
     }
     std::sort(logs.begin(), logs.end());
+    std::sort(ssts.begin(), ssts.end(), std::greater<>());  // newest first
+    auto version = std::make_shared<Version>();
+    for (std::uint64_t num : ssts) {
+      std::shared_ptr<Table> t;
+      if (Status s = Table::open(env_, numberedName(path_, num, "sst"), num, &t); !s.isOk()) return s;
+      version->tables.push_back(std::move(t));
+    }
+    version_ = std::move(version);
 
     // Replaying every log in order is idempotent, so a crash at any point of this
     // procedure (even in the middle of the re-write below) can simply be recovered again.
@@ -112,12 +130,14 @@ class DBImpl final : public DB {
 
     // Re-write the recovered state into a fresh log (dropping any torn tail), then retire the old ones.
     const std::uint64_t number = max_number + 1;
+    next_file_ = number + 1;
     std::unique_ptr<WritableFile> f;
     if (Status s = env_->newWritableFile(numberedName(path_, number, "log"), false, &f); !s.isOk()) return s;
     wal_ = std::make_unique<WalWriter>(std::move(f));
-    for (const auto& [k, v] : mem_) {
+    cur_log_name_ = numberedName(path_, number, "log");
+    for (const auto& [k, e] : mem_.entries()) {
       std::string payload;
-      encodeEntry(&payload, ValueType::Value, k, v);
+      encodeEntry(&payload, e.type, k, e.value);
       if (Status s = wal_->addRecord(payload); !s.isOk()) return s;
     }
     if (Status s = wal_->sync(); !s.isOk()) return s;
@@ -139,11 +159,38 @@ class DBImpl final : public DB {
     if (Status s = checkKey(key); !s.isOk()) return s;
     return guarded([&] {
       std::lock_guard<std::mutex> g(mu_);
-      auto it = mem_.find(std::string(key));
-      if (it == mem_.end()) return Status::notFound();
-      *value = it->second;
-      return Status::ok();
+      switch (mem_.get(key, value)) {
+        case LookupState::Found: return Status::ok();
+        case LookupState::Deleted: return Status::notFound();
+        case LookupState::Absent: break;
+      }
+      for (const auto& t : version_->tables) {  // newest first: the first table that knows the key wins
+        LookupState st;
+        if (Status s = t->get(key, &st, value); !s.isOk()) return s;
+        if (st == LookupState::Found) return Status::ok();
+        if (st == LookupState::Deleted) return Status::notFound();
+      }
+      return Status::notFound();
     });
+  }
+
+  Status flush() override {
+    return guarded([&] {
+      std::lock_guard<std::mutex> g(mu_);
+      if (!bg_error_.isOk()) return bg_error_;
+      Status s = flushLocked();
+      if (!s.isOk()) bg_error_ = s;
+      return s;
+    });
+  }
+
+  bool getProperty(Slice name, std::string* value) override {
+    std::lock_guard<std::mutex> g(mu_);
+    if (name == "strata.num-tables") *value = std::to_string(version_->tables.size());
+    else if (name == "strata.num-flushes") *value = std::to_string(num_flushes_);
+    else if (name == "strata.memtable-bytes") *value = std::to_string(mem_.bytes());
+    else return false;
+    return true;
   }
 
   Status del(Slice key) override {
@@ -156,16 +203,8 @@ class DBImpl final : public DB {
     ValueType type;
     std::string_view key, value;
     if (!decodeEntry(payload, &type, &key, &value)) return Status::corruption("undecodable WAL entry");
-    apply(type, key, value);
+    mem_.apply(type, key, value);
     return Status::ok();
-  }
-
-  void apply(ValueType type, std::string_view key, std::string_view value) {
-    if (type == ValueType::Value) {
-      mem_[std::string(key)] = std::string(value);
-    } else {
-      mem_.erase(std::string(key));
-    }
   }
 
   Status write(ValueType type, Slice key, Slice value) {
@@ -181,7 +220,62 @@ class DBImpl final : public DB {
     } else {
       unsynced_ = true;
     }
-    apply(type, key, value);  // only acknowledged (logged) writes become visible
+    mem_.apply(type, key, value);  // only acknowledged (logged) writes become visible
+    if (mem_.bytes() >= opts_.memtable_bytes) {
+      // The write itself is durable in the log; a failed flush poisons later writes instead.
+      if (Status s = flushLocked(); !s.isOk()) bg_error_ = s;
+    }
+    return Status::ok();
+  }
+
+  /// Turns the memtable into an SSTable and retires its log. Crash-safe at every step:
+  /// the table appears under its final name only via an atomic rename after it was fsynced,
+  /// and the old log is deleted last, so recovery can only ever see a superset of the data
+  /// (replaying a log whose contents are already in a table is harmless).
+  Status flushLocked() {
+    if (mem_.empty()) return Status::ok();
+    const std::uint64_t log_no = next_file_++;
+    const std::uint64_t sst_no = next_file_++;
+    std::unique_ptr<WritableFile> logf;
+    if (Status s = env_->newWritableFile(numberedName(path_, log_no, "log"), false, &logf); !s.isOk()) return s;
+    const std::string tmp = numberedName(path_, sst_no, "tmp");
+    const std::string fin = numberedName(path_, sst_no, "sst");
+    {
+      std::unique_ptr<WritableFile> f;
+      if (Status s = env_->newWritableFile(tmp, false, &f); !s.isOk()) return s;
+      TableBuilder b(std::move(f), opts_.block_size);
+      Status s;
+      for (const auto& [k, e] : mem_.entries()) {
+        s = b.add(e.type, k, e.value);
+        if (!s.isOk()) break;
+      }
+      if (s.isOk()) s = b.finish();
+      if (!s.isOk()) {
+        (void)env_->removeFile(tmp);
+        return s;
+      }
+    }
+    if (Status s = env_->renameFile(tmp, fin); !s.isOk()) return s;
+    if (Status s = env_->syncDir(path_); !s.isOk()) return s;
+    std::shared_ptr<Table> table;
+    if (Status s = Table::open(env_, fin, sst_no, &table); !s.isOk()) return s;
+
+    auto nv = std::make_shared<Version>();
+    nv->tables.push_back(std::move(table));
+    nv->tables.insert(nv->tables.end(), version_->tables.begin(), version_->tables.end());
+    version_ = std::move(nv);
+    mem_.clear();
+    ++num_flushes_;
+
+    // Retire the old log. If it cannot be deleted it would later replay stale values over newer
+    // tables, so that is an error (the manifest of M5 removes this failure mode).
+    (void)wal_->sync();
+    (void)wal_->close();
+    const std::string old = cur_log_name_;
+    wal_ = std::make_unique<WalWriter>(std::move(logf));
+    cur_log_name_ = numberedName(path_, log_no, "log");
+    unsynced_ = false;
+    if (Status s = env_->removeFile(old); !s.isOk()) return s;
     return Status::ok();
   }
 
@@ -206,7 +300,14 @@ class DBImpl final : public DB {
   bool stop_ = false;
   bool unsynced_ = false;
   Status bg_error_;
-  std::map<std::string, std::string> mem_;
+  struct Version {
+    std::vector<std::shared_ptr<Table>> tables;  // newest first
+  };
+  MemTable mem_;
+  std::shared_ptr<const Version> version_ = std::make_shared<Version>();
+  std::uint64_t next_file_ = 1;
+  std::uint64_t num_flushes_ = 0;
+  std::string cur_log_name_;
   std::unique_ptr<WalWriter> wal_;
   std::thread syncer_;
 };

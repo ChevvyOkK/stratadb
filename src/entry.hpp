@@ -19,22 +19,34 @@ inline void encodeEntry(std::string* dst, ValueType type, std::string_view key, 
   dst->append(value);
 }
 
-inline bool decodeEntry(std::string_view in, ValueType* type, std::string_view* key, std::string_view* value) {
-  if (in.size() < 1 + 4) return false;
-  const auto t = static_cast<unsigned char>(in[0]);
+/// Consumes one entry from the front of `*in` (used for blocks that hold many entries).
+inline bool readEntry(std::string_view* in, ValueType* type, std::string_view* key, std::string_view* value) {
+  std::string_view rest = *in;
+  if (rest.size() < 1 + 4) return false;
+  const auto t = static_cast<unsigned char>(rest[0]);
   if (t > 1) return false;
-  const std::uint32_t klen = decodeFixed32(in.data() + 1);
-  std::size_t pos = 5;
-  if (in.size() - pos < klen) return false;
-  *key = in.substr(pos, klen);
-  pos += klen;
-  if (in.size() - pos < 4) return false;
-  const std::uint32_t vlen = decodeFixed32(in.data() + pos);
-  pos += 4;
-  if (in.size() - pos != vlen) return false;
-  *value = in.substr(pos, vlen);
+  const std::uint32_t klen = decodeFixed32(rest.data() + 1);
+  rest.remove_prefix(5);
+  if (rest.size() < klen) return false;
+  const std::string_view k = rest.substr(0, klen);
+  rest.remove_prefix(klen);
+  if (rest.size() < 4) return false;
+  const std::uint32_t vlen = decodeFixed32(rest.data());
+  rest.remove_prefix(4);
+  if (rest.size() < vlen) return false;
+  *key = k;
+  *value = rest.substr(0, vlen);
+  rest.remove_prefix(vlen);
   *type = static_cast<ValueType>(t);
+  *in = rest;
   return true;
 }
+
+/// Decodes a buffer that holds exactly one entry (a WAL payload).
+inline bool decodeEntry(std::string_view in, ValueType* type, std::string_view* key, std::string_view* value) {
+  return readEntry(&in, type, key, value) && in.empty();
+}
+
+enum class LookupState { Absent, Found, Deleted };
 
 }  // namespace strata

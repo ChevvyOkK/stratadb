@@ -15,6 +15,8 @@ add_executable(stratadb_tests
   test_api.cpp
   test_crc_wal.cpp
   test_recovery.cpp
+  test_table.cpp
+  test_flush.cpp
 )
 target_link_libraries(stratadb_tests PRIVATE stratadb doctest::doctest)
 target_include_directories(stratadb_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)

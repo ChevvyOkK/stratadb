@@ -31,6 +31,10 @@ struct Options {
   SyncPolicy sync_policy = SyncPolicy::Always;
   /// Period of the background fsync for SyncPolicy::Interval.
   unsigned sync_interval_ms = 100;
+  /// The memtable is flushed to an SSTable once it holds this many bytes.
+  std::size_t memtable_bytes = 4 * 1024 * 1024;
+  /// Target size of an SSTable data block (before the block is cut).
+  std::size_t block_size = 4096;
   /// File-system abstraction; nullptr means the real file system (or a private MemEnv
   /// if `in_memory`). Not owned; must outlive the DB.
   Env* env = nullptr;

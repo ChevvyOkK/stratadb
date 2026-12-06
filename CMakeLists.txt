@@ -37,6 +37,7 @@ add_library(stratadb STATIC
   src/env_mem.cpp
   src/env_posix.cpp
   src/status.cpp
+  src/table.cpp
   src/wal.cpp
 )
 find_package(Threads REQUIRED)
